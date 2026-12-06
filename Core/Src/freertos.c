@@ -85,6 +85,34 @@ uint16_t key2_filter = 0;
 uint16_t key3_filter = 0;
 uint16_t key4_filter = 0;
 
+/* 板载 K1(PB14) 时间戳消抖 */
+static uint32_t s_k1_last_ms = 0;
+
+/* 旋转编码器 M13: S1(A相)=PB12  S2(B相)=PB0  按压=PB1 */
+static uint8_t s_enc_prev = 0;   /* 上一次的 (S1<<1)|S2 */
+static int8_t  s_enc_acc  = 0;   /* 累加器, 满 +-4 算一格 */
+
+/* 正交解码状态表: index = (prev << 2) | cur, cur = (S1 << 1) | S2
+ * 非法跳变(丢步/抖动)返回 0, 不会误计 */
+static const int8_t s_enc_qtable[16] = {
+     0, -1,  1,  0,
+     1,  0,  0, -1,
+    -1,  0,  0,  1,
+     0,  1, -1,  0
+};
+
+/* 读两相电平, 查表累加. 必须在 S1/S2 双边沿中断里调用 */
+static void Encoder_Update(void)
+{
+	uint8_t s1  = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_12) == GPIO_PIN_SET);
+	uint8_t s2  = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_0)  == GPIO_PIN_SET);
+	uint8_t cur = (uint8_t)((s1 << 1) | s2);
+	uint8_t idx = (uint8_t)((s_enc_prev << 2) | cur);
+
+	s_enc_acc += s_enc_qtable[idx];
+	s_enc_prev = cur;
+}
+
 /* USER CODE END Variables */
 /* Definitions for defaultTask */
 osThreadId_t defaultTaskHandle;
@@ -112,6 +140,18 @@ void StartDefaultTask(void *argument);
 
 void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 
+/* Hook prototypes */
+void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName);
+
+/* USER CODE BEGIN 4 */
+void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
+{
+   /* Run time stack overflow checking is performed if
+   configCHECK_FOR_STACK_OVERFLOW is defined to 1 or 2. This hook function is
+   called if a stack overflow is detected. */
+}
+/* USER CODE END 4 */
+
 /**
   * @brief  FreeRTOS initialization
   * @param  None
@@ -120,6 +160,10 @@ void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
 	buzzer_init();
+
+	/* 编码器初始相位: 先读一次真实电平, 否则第一格可能误判 */
+	s_enc_prev = (uint8_t)(((HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_12) == GPIO_PIN_SET) << 1) |
+	                       (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_0)  == GPIO_PIN_SET));
   /* USER CODE END Init */
 
   /* USER CODE BEGIN RTOS_MUTEX */
@@ -153,7 +197,6 @@ void MX_FREERTOS_Init(void) {
   /* Create the thread(s) */
   /* creation of defaultTask */
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
-//  xTaskCreate(RootTask, "RootTask", 128, NULL, osPriorityNormal, &xRootTaskHandle);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -217,8 +260,8 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 	/* some data maybe useless */
 	extern BaseType_t end_flag;
 	extern BaseType_t seclect_end;
-	BaseType_t  RM_Flag, LM_Flag, EN_Flag, EX_Flag;
-	Key_data key_data;
+	BaseType_t  RM_Flag, LM_Flag, EN_Flag, UP_Flag;
+	Key_data key_data = {0};   /* 必须清零: 只写一个字段, 其余三字节会带栈上垃圾 */
 		
     if(GPIO_Pin == GPIO_PIN_11)
 	{ 
@@ -250,22 +293,53 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 		if(end_flag == 1&&seclect_end == 0)
 		{
 			EN_Flag = 1;
-			key_data.updata = EN_Flag;
+			key_data.exdata = EN_Flag;
 			xQueueSendToBackFromISR(g_xQueueMenu, &key_data, NULL);
 			HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
 			EN_Flag = 0;
 		}
 	}
-	if(GPIO_Pin == GPIO_PIN_0)
+	/* 旋转编码器 S1(PB12)/S2(PB0): 双边沿, 正交解码, 满 +-4 算一格 */
+	if(GPIO_Pin == GPIO_PIN_12 || GPIO_Pin == GPIO_PIN_0)
 	{
-		for(int i = 0; i<5000; i++){}		
-		if(end_flag == 1&&seclect_end == 0)
+		Encoder_Update();
+
+		if(s_enc_acc >= 4)
 		{
-			EX_Flag = 1;
-			key_data.exdata = EX_Flag;
-			if(end_flag == 1&&seclect_end == 0)xQueueSendToBackFromISR(g_xQueueMenu, &key_data, NULL);
-			HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
-			EX_Flag = 0;
+			s_enc_acc = 0;
+			if(end_flag == 1&&seclect_end == 0)
+			{
+				key_data.rdata = 1;   /* 顺时针 -> 右 */
+				xQueueSendToBackFromISR(g_xQueueMenu, &key_data, NULL);
+				HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+			}
+		}
+		else if(s_enc_acc <= -4)
+		{
+			s_enc_acc = 0;
+			if(end_flag == 1&&seclect_end == 0)
+			{
+				key_data.ldata = 1;   /* 逆时针 -> 左 */
+				xQueueSendToBackFromISR(g_xQueueMenu, &key_data, NULL);
+				HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+			}
+		}
+	}
+	/* 板载 K1(PB14): 发送 updata (确认/切换), 按下为下降沿 */
+	if(GPIO_Pin == GPIO_PIN_14)
+	{
+		uint32_t now = HAL_GetTick();
+		if(now - s_k1_last_ms > 200U)
+		{
+			s_k1_last_ms = now;
+			if(end_flag == 1&&seclect_end == 0)
+			{
+				UP_Flag = 1;
+				key_data.updata = UP_Flag;
+				xQueueSendToBackFromISR(g_xQueueMenu, &key_data, NULL);
+				HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+				UP_Flag = 0;
+			}
 		}
 	}
 }

@@ -41,7 +41,7 @@ typedef struct str1{
 }str1, *p_str;
 
 void u8g2_config(void);
-void ui_run(int* a, int* a_trg, int b);
+void ui_run(int32_t* a, int32_t* a_trg, int b);
 void ui_left(int32_t* a, int b);
 void ui_right(int32_t* a, int b);
 void ui_up(int32_t* a, int b);

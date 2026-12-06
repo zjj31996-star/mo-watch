@@ -21,7 +21,7 @@ void u8g2_config(void)
 }
 
 /* run! */
-void ui_run(int* a, int* a_trg, int b)
+void ui_run(int32_t* a, int32_t* a_trg, int b)
 {
 	if(*a < *a_trg){
 		*a+=b;
