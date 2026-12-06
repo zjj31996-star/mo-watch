@@ -21,74 +21,60 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "main.h"
-#include "cmsis_os.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "event_groups.h"
 #include "queue.h"
-#include "u8g2.h"
-#include "beep.h"
-#include "Data.h"
-#include "ShowTimeTask.h"
-#include "ShowMenu.h"
-//#include "ShowCalendar.h"
-//#include "ShowClock.h"
-//#include "ShowFlashLight.h"
-//#include "ShowSetting.h"
-//#include "ShowWoodenFish.h"
-//#include "ShowHRSPO2.h"
-//#include "RootTask.h"
-/*dongshan_driver*/
-//#include "driver_dht11.h"
-//#include "driver_passive_buzzer.h"
+#include "timers.h"
+#include "gpio.h"
+
+#include "AppShared.h"
+#include "KeyTask.h"
+#include "BuzzerTask.h"
+#include "UITask.h"
 /* USER CODE END Includes */
-
-/* Private typedef -----------------------------------------------------------*/
-/* USER CODE BEGIN PTD */
-
-/* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
-#define Task_default_size 128
+/* 任务栈大小, 单位 word (4 字节).
+ * FreeRTOSConfig.h 中 configTOTAL_HEAP_SIZE 只有 8192 字节 (heap_4),
+ * 空闲任务(512B) + 定时器任务(1024B) 已占约 1.6KB, 应用任务必须精打细算:
+ *   KeyTask    640 B : 只做消抖和入队
+ *   BuzzerTask 512 B : 只操作 PWM
+ *   UITask    1536 B : u8g2 绘制 + 字库解码
+ * 合计约 4.9KB, 留出余量给第二步的 SensorTask 和队列. */
+#define KEY_TASK_STACK_WORDS     160
+#define BUZZER_TASK_STACK_WORDS  128
+#define UI_TASK_STACK_WORDS      384
+
+/* 任务优先级: 按键响应最高, UI 次之, 蜂鸣器最低 */
+#define KEY_TASK_PRIORITY        4
+#define UI_TASK_PRIORITY         3
+#define BUZZER_TASK_PRIORITY     2
+
+/* 队列长度 */
+#define KEY_EVENT_QUEUE_LEN      8
+#define BUZZER_QUEUE_LEN         4
 
 /* USER CODE END PD */
 
-/* Private macro -------------------------------------------------------------*/
-/* USER CODE BEGIN PM */
-
-/* USER CODE END PM */
-
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
-/* some task handle */
-TimerHandle_t g_Timer;
-TimerHandle_t g_Clock_Timer;
 
-TaskHandle_t xRootTaskHandle = NULL;
+/* ---------- 内核对象 (全工程唯一创建点: MX_FREERTOS_Init) ---------- */
+QueueHandle_t g_xQueueKeyEvent = NULL;
+QueueHandle_t g_xQueueBuzzer   = NULL;
+QueueHandle_t g_xQueueDht11    = NULL;
 
-TaskHandle_t xShowTimeTaskHandle = NULL;
-TaskHandle_t xShowMenuTaskHandle = NULL;
-TaskHandle_t xShowCalendarTaskHandle = NULL;
-TaskHandle_t xShowClockTaskHandle = NULL;
-TaskHandle_t xShowFlashLightTaskHandle = NULL;
-TaskHandle_t xShowSettingTaskHandle = NULL;
-TaskHandle_t xShowWoodenFishTaskHandle = NULL;
-TaskHandle_t xShowDHT11TaskHandle = NULL;
-TaskHandle_t xShowHRSPO2TaskHandle = NULL;
+TaskHandle_t xKeyTaskHandle    = NULL;
+TaskHandle_t xBuzzerTaskHandle = NULL;
+TaskHandle_t xUITaskHandle     = NULL;
 
-QueueHandle_t g_xQueueMenu;	
-uint16_t key1_filter = 0;
-uint16_t key2_filter = 0;
-uint16_t key3_filter = 0;
-uint16_t key4_filter = 0;
+TimerHandle_t g_Timer       = NULL;
+TimerHandle_t g_Clock_Timer = NULL;
 
-/* 板载 K1(PB14) 时间戳消抖 */
-static uint32_t s_k1_last_ms = 0;
-
-/* 旋转编码器 M13: S1(A相)=PB12  S2(B相)=PB0  按压=PB1 */
+/* ---------- 旋转编码器 M13: S1(A相)=PB12  S2(B相)=PB0  按压=PB1 ---------- */
 static uint8_t s_enc_prev = 0;   /* 上一次的 (S1<<1)|S2 */
 static int8_t  s_enc_acc  = 0;   /* 累加器, 满 +-4 算一格 */
 
@@ -114,41 +100,35 @@ static void Encoder_Update(void)
 }
 
 /* USER CODE END Variables */
-/* Definitions for defaultTask */
-osThreadId_t defaultTaskHandle;
-const osThreadAttr_t defaultTask_attributes = {
-  .name = "defaultTask",
-  .stack_size = 128 * 4,
-  .priority = (osPriority_t) osPriorityNormal,
-};
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
 
-extern void ClockTimerCallBackFun(void);
-
-extern void ShowDHT11Task(void *params);
-extern void ShowCalendarTask(void *params);
-extern void ShowFlashLightTask(void *params);
-extern void ShowWoodenFishTask(void *params);
-extern void ShowClockTimeTask(void *params);
-extern void ShowSetting_Task(void *params);
-
-/* USER CODE END FunctionPrototypes */
-
-void StartDefaultTask(void *argument);
-
 void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 
 /* Hook prototypes */
-void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName);
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName);
+
+/* USER CODE END FunctionPrototypes */
 
 /* USER CODE BEGIN 4 */
-void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
-   /* Run time stack overflow checking is performed if
-   configCHECK_FOR_STACK_OVERFLOW is defined to 1 or 2. This hook function is
-   called if a stack overflow is detected. */
+    /* 栈溢出现场: 关闭中断, 让板载 LED (PC13, 低电平点亮) 慢速闪烁.
+     * 见到这种闪烁说明有任务栈设小了, 在这里下断点可看 xTask/pcTaskName. */
+    (void)xTask;
+    (void)pcTaskName;
+
+    taskDISABLE_INTERRUPTS();
+
+    for (;;)
+    {
+        HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+        for (volatile uint32_t i = 0; i < 800000U; i++)
+        {
+            __NOP();
+        }
+    }
 }
 /* USER CODE END 4 */
 
@@ -159,11 +139,18 @@ void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
-	buzzer_init();
 
 	/* 编码器初始相位: 先读一次真实电平, 否则第一格可能误判 */
 	s_enc_prev = (uint8_t)(((HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_12) == GPIO_PIN_SET) << 1) |
 	                       (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_0)  == GPIO_PIN_SET));
+
+#if (APP_LEGACY_KEYS_ENABLED == 0)
+	/* 旧外接键 PB10/PB11 已拆除后悬空, 但 gpio.c 仍开着它们的 EXTI.
+	 * 这里直接把 EXTI 线 10/11 从中断屏蔽寄存器里关掉 (引脚配置不动),
+	 * 悬空抖动就不会再进中断, 更不会变成菜单里的按键事件. */
+	EXTI->IMR &= ~(EXTI_IMR_MR10 | EXTI_IMR_MR11);
+#endif
+
   /* USER CODE END Init */
 
   /* USER CODE BEGIN RTOS_MUTEX */
@@ -175,50 +162,52 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE END RTOS_SEMAPHORES */
 
   /* USER CODE BEGIN RTOS_TIMERS */
-  /* start timers, add new ones, ... */
-	/* time and clock's Timer */
-	g_Timer = xTimerCreate("Timer1",
-				1000,
+	/* 软件定时器: 只在这里创建一次, 子任务里不再出现 xTimerCreate */
+	g_Timer = xTimerCreate("SecTimer",
+				pdMS_TO_TICKS(1000),
 				pdTRUE,
 				NULL,
-				(TimerCallbackFunction_t)TimerCallBackFun);
-	
-	g_Clock_Timer = xTimerCreate("Timer2",
-				100,
+				TimerCallBackFun);
+
+	g_Clock_Timer = xTimerCreate("Clock100ms",
+				pdMS_TO_TICKS(100),
 				pdTRUE,
 				NULL,
-				(TimerCallbackFunction_t)ClockTimerCallBackFun);
+				ClockTimerCallBackFun);
+
+	configASSERT(g_Timer != NULL);
+	configASSERT(g_Clock_Timer != NULL);
+
+	/* 主表盘定时器开机即走; g_Clock_Timer 由时钟 App 页面按需启动 */
+	xTimerStart(g_Timer, 0);
   /* USER CODE END RTOS_TIMERS */
 
   /* USER CODE BEGIN RTOS_QUEUES */
-  /* add queues, ... */
+	/* 队列: 只在这里创建一次.
+	 *   按键事件队列: 8 深度, 元素为 KeyEvent_t 枚举
+	 *   蜂鸣器队列  : 4 深度, 元素为 BuzzerNote_t
+	 *   DHT11 邮箱  : 长度 1, SensorTask 用 xQueueOverwrite 覆写最新读数 */
+	g_xQueueKeyEvent = xQueueCreate(KEY_EVENT_QUEUE_LEN, sizeof(KeyEvent_t));
+	g_xQueueBuzzer   = xQueueCreate(BUZZER_QUEUE_LEN, sizeof(BuzzerNote_t));
+	g_xQueueDht11    = xQueueCreate(1, sizeof(Dht11Data_t));
+
+	configASSERT(g_xQueueKeyEvent != NULL);
+	configASSERT(g_xQueueBuzzer != NULL);
+	configASSERT(g_xQueueDht11 != NULL);
   /* USER CODE END RTOS_QUEUES */
 
-  /* Create the thread(s) */
-  /* creation of defaultTask */
-  defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
-
   /* USER CODE BEGIN RTOS_THREADS */
-  /* add threads, ... */
-  
-  /* create some tasks */
-	xTaskCreate(ShowTimeTask, "ShowTimeTask", 128, NULL, osPriorityNormal, &xShowTimeTaskHandle);
-	xTaskCreate(ShowMenuTask, "ShowMenuTask", 256, NULL, osPriorityNormal, &xShowMenuTaskHandle);
+	/* 任务: 3 个应用任务 + 空闲/定时器服务任务 (内核自动创建) */
+	xTaskCreate(KeyTask,    "KeyTask",
+	            KEY_TASK_STACK_WORDS, NULL, KEY_TASK_PRIORITY,    &xKeyTaskHandle);
+	xTaskCreate(BuzzerTask, "BuzzerTask",
+	            BUZZER_TASK_STACK_WORDS, NULL, BUZZER_TASK_PRIORITY, &xBuzzerTaskHandle);
+	xTaskCreate(UITask,     "UITask",
+	            UI_TASK_STACK_WORDS, NULL, UI_TASK_PRIORITY,      &xUITaskHandle);
 
-/******** 5 apps ********/
-	/*1*/
-  	xTaskCreate(ShowCalendarTask, "ShowCalendarTask", 256, NULL, osPriorityNormal, &xShowCalendarTaskHandle);
-	/*2*/
-  	xTaskCreate(ShowFlashLightTask, "ShowFlashLightTask", Task_default_size, NULL, osPriorityNormal, &xShowFlashLightTaskHandle);
-    /*3*/
-  	xTaskCreate(ShowDHT11Task, "ShowDHT11Task", Task_default_size, NULL, osPriorityNormal, &xShowDHT11TaskHandle);
-	//xTaskCreate(ShowWoodenFishTask, "ShowWoodenFishTask", Task_default_size, NULL, osPriorityNormal, &xShowWoodenFishTaskHandle);
-    /*4*/
-  	xTaskCreate(ShowClockTimeTask, "ShowClockTimeTask", Task_default_size, NULL, osPriorityNormal, &xShowClockTaskHandle);
-	/*5*/
-  	xTaskCreate(ShowSetting_Task, "ShowSetting_Task", 256, NULL, osPriorityNormal, &xShowSettingTaskHandle);
-
-//	PassiveBuzzer_Test();
+	configASSERT(xKeyTaskHandle != NULL);
+	configASSERT(xBuzzerTaskHandle != NULL);
+	configASSERT(xUITaskHandle != NULL);
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -227,121 +216,64 @@ void MX_FREERTOS_Init(void) {
 
 }
 
-/* USER CODE BEGIN Header_StartDefaultTask */
-/**
-  * @brief  Function implementing the defaultTask thread.
-  * @param  argument: Not used
-  * @retval None
-  */
-/* USER CODE END Header_StartDefaultTask */
-void StartDefaultTask(void *argument)
-{
-  /* USER CODE BEGIN StartDefaultTask */
-  /* Infinite loop */
-	
-	/* launch time Timer */
-	if(g_Timer != NULL)
-	{
-		xTimerStart(g_Timer, 0);
-	}
-	for(;;)
-	{
-		osDelay(1);
-	}
-  /* USER CODE END StartDefaultTask */
-}
-
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+
+/**
+  * @brief  EXTI 回调: 只做最短的处理, 然后唤醒任务.
+  *         编码器脉冲 -> 干净的 KeyEvent_t 枚举直接入队;
+  *         物理按键   -> xTaskNotifyFromISR 唤醒 KeyTask 做时间戳消抖.
+  */
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
-{	
-	/* key interrupt : send data to queue */
-	
-	/* some data maybe useless */
-	extern BaseType_t end_flag;
-	extern BaseType_t seclect_end;
-	BaseType_t  RM_Flag, LM_Flag, EN_Flag, UP_Flag;
-	Key_data key_data = {0};   /* 必须清零: 只写一个字段, 其余三字节会带栈上垃圾 */
-		
-    if(GPIO_Pin == GPIO_PIN_11)
-	{ 
-		for(int i = 0; i<5000; i++){}
-		if(end_flag == 1&&seclect_end == 0)
-		{
-			RM_Flag = 1;
-			key_data.rdata = RM_Flag;
-			xQueueSendToBackFromISR(g_xQueueMenu, &key_data, NULL);
-			HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
-			RM_Flag = 0;			
-		}
-	}
-	if(GPIO_Pin == GPIO_PIN_10)
-	{ 
-		for(int i = 0; i<5000; i++){}
-		if(end_flag == 1&&seclect_end == 0)
-		{
-		 	LM_Flag = 1;
-			key_data.ldata = LM_Flag;
-			xQueueSendToBackFromISR(g_xQueueMenu, &key_data, NULL);
-			HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
-			LM_Flag = 0;
-		}
-	}
-	if(GPIO_Pin == GPIO_PIN_1)
-	{
-		for(int i = 0; i<5000; i++){}		
-		if(end_flag == 1&&seclect_end == 0)
-		{
-			EN_Flag = 1;
-			key_data.exdata = EN_Flag;
-			xQueueSendToBackFromISR(g_xQueueMenu, &key_data, NULL);
-			HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
-			EN_Flag = 0;
-		}
-	}
+{
+	BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+
 	/* 旋转编码器 S1(PB12)/S2(PB0): 双边沿, 正交解码, 满 +-4 算一格 */
-	if(GPIO_Pin == GPIO_PIN_12 || GPIO_Pin == GPIO_PIN_0)
+	if (GPIO_Pin == GPIO_PIN_12 || GPIO_Pin == GPIO_PIN_0)
 	{
+		KeyEvent_t evt = KEY_EVENT_NONE;
+
 		Encoder_Update();
 
-		if(s_enc_acc >= 4)
+		if (s_enc_acc >= 4)
 		{
 			s_enc_acc = 0;
-			if(end_flag == 1&&seclect_end == 0)
-			{
-				key_data.rdata = 1;   /* 顺时针 -> 右 */
-				xQueueSendToBackFromISR(g_xQueueMenu, &key_data, NULL);
-				HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
-			}
+			evt = KEY_EVENT_ENCODER_CW;    /* 顺时针 -> 右 */
 		}
-		else if(s_enc_acc <= -4)
+		else if (s_enc_acc <= -4)
 		{
 			s_enc_acc = 0;
-			if(end_flag == 1&&seclect_end == 0)
-			{
-				key_data.ldata = 1;   /* 逆时针 -> 左 */
-				xQueueSendToBackFromISR(g_xQueueMenu, &key_data, NULL);
-				HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
-			}
+			evt = KEY_EVENT_ENCODER_CCW;   /* 逆时针 -> 左 */
+		}
+
+		if (evt != KEY_EVENT_NONE)
+		{
+			xQueueSendToBackFromISR(g_xQueueKeyEvent, &evt, &xHigherPriorityTaskWoken);
 		}
 	}
-	/* 板载 K1(PB14): 发送 updata (确认/切换), 按下为下降沿 */
-	if(GPIO_Pin == GPIO_PIN_14)
+	/* 板载 K1(PB14): 下降沿 = 按下 */
+	else if (GPIO_Pin == GPIO_PIN_14)
 	{
-		uint32_t now = HAL_GetTick();
-		if(now - s_k1_last_ms > 200U)
-		{
-			s_k1_last_ms = now;
-			if(end_flag == 1&&seclect_end == 0)
-			{
-				UP_Flag = 1;
-				key_data.updata = UP_Flag;
-				xQueueSendToBackFromISR(g_xQueueMenu, &key_data, NULL);
-				HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
-				UP_Flag = 0;
-			}
-		}
+		xTaskNotifyFromISR(xKeyTaskHandle, KEY_NOTIFY_K1, eSetBits,
+		                   &xHigherPriorityTaskWoken);
 	}
+	/* 编码器轴按压(PB1): 上升沿 = 松开 */
+	else if (GPIO_Pin == GPIO_PIN_1)
+	{
+		xTaskNotifyFromISR(xKeyTaskHandle, KEY_NOTIFY_ENC_PRESS, eSetBits,
+		                   &xHigherPriorityTaskWoken);
+	}
+	/* 旧外接左右键 (PB10/PB11): 已被 M13 编码器取代, 默认关闭 (见 AppShared.h) */
+#if APP_LEGACY_KEYS_ENABLED
+	else if (GPIO_Pin == GPIO_PIN_10 || GPIO_Pin == GPIO_PIN_11)
+	{
+		xTaskNotifyFromISR(xKeyTaskHandle,
+		                   (GPIO_Pin == GPIO_PIN_10) ? KEY_NOTIFY_KEY_LEFT
+		                                             : KEY_NOTIFY_KEY_RIGHT,
+		                   eSetBits, &xHigherPriorityTaskWoken);
+	}
+#endif
+
+	portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
 }
 /* USER CODE END Application */
-

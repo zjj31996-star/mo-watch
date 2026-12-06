@@ -51,21 +51,27 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
-    driver/beep.c
     driver/driver_dht11.c
     driver/driver_passive_buzzer.c
     driver/driver_timer.c
 
+    # 新的 RTOS 任务结构: 内核对象统一在 freertos.c 创建
     mytasks/Data.c
-    mytasks/RootTask.c
-    mytasks/ShowCalendar.c
-    mytasks/ShowClock.c
-    mytasks/ShowDHT11.c
-    mytasks/ShowFlashLight.c
-    mytasks/ShowMenu.c
-    mytasks/ShowSetting.c
-    mytasks/ShowTimeTask.c
-    mytasks/ShowWoodenFish.c
+    mytasks/KeyTask.c
+    mytasks/BuzzerTask.c
+    mytasks/UITask.c
+
+    # 以下文件暂时屏蔽, 第二步迁入 UITask 状态机后再删除:
+    #   driver/beep.c            (被 BuzzerTask 的队列方案取代)
+    #   mytasks/RootTask.c
+    #   mytasks/ShowCalendar.c
+    #   mytasks/ShowClock.c
+    #   mytasks/ShowDHT11.c
+    #   mytasks/ShowFlashLight.c
+    #   mytasks/ShowMenu.c       (菜单页已并入 UITask)
+    #   mytasks/ShowSetting.c
+    #   mytasks/ShowTimeTask.c   (主表盘已并入 UITask)
+    #   mytasks/ShowWoodenFish.c
 
     u8g2/mui.c
     u8g2/mui_u8g2.c
