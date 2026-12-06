@@ -1,0 +1,7 @@
+# 构建产物（CMake 输出，含 .elf/.o/.map，约 48MB）
+build/
+
+# IDE / 工具链本机配置（含本机路径、调试端口、bundles 缓存）
+.vscode/
+.settings/
+.clangd
