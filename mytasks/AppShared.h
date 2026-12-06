@@ -50,6 +50,10 @@ extern QueueHandle_t g_xQueueDht11;      /* 长度 1, 元素 Dht11Data_t (邮箱
 extern TaskHandle_t xKeyTaskHandle;
 extern TaskHandle_t xBuzzerTaskHandle;
 extern TaskHandle_t xUITaskHandle;
+extern TaskHandle_t xSensorTaskHandle;
+
+/* 提示音开关: 0=有声(默认), 1=静音; 由设置页切换, Buzzer_Play 检查 */
+extern uint8_t g_sound_muted;
 
 extern TimerHandle_t g_Timer;            /* 1 s 周期: 主表盘走时 */
 extern TimerHandle_t g_Clock_Timer;      /* 100 ms 周期: 时钟 App 秒表 */

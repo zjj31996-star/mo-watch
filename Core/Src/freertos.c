@@ -32,6 +32,7 @@
 #include "KeyTask.h"
 #include "BuzzerTask.h"
 #include "UITask.h"
+#include "SensorTask.h"
 /* USER CODE END Includes */
 
 /* Private define ------------------------------------------------------------*/
@@ -39,19 +40,22 @@
 
 /* 任务栈大小, 单位 word (4 字节).
  * FreeRTOSConfig.h 中 configTOTAL_HEAP_SIZE 只有 8192 字节 (heap_4),
- * 空闲任务(512B) + 定时器任务(1024B) 已占约 1.6KB, 应用任务必须精打细算:
+ * 实测内核结构体: TCB=84B Queue=72B Timer=44B, 空闲/定时器任务约 1.6KB:
  *   KeyTask    640 B : 只做消抖和入队
  *   BuzzerTask 512 B : 只操作 PWM
  *   UITask    1536 B : u8g2 绘制 + 字库解码
- * 合计约 4.9KB, 留出余量给第二步的 SensorTask 和队列. */
+ *   SensorTask 640 B : DHT11 位操作 + 邮箱覆写
+ * 合计约 5.9KB, 堆还剩约 2.2KB 余量. */
 #define KEY_TASK_STACK_WORDS     160
 #define BUZZER_TASK_STACK_WORDS  128
 #define UI_TASK_STACK_WORDS      384
+#define SENSOR_TASK_STACK_WORDS  160
 
-/* 任务优先级: 按键响应最高, UI 次之, 蜂鸣器最低 */
+/* 任务优先级: 按键响应最高, UI 次之, 蜂鸣器再次, 传感器采集最低 */
 #define KEY_TASK_PRIORITY        4
 #define UI_TASK_PRIORITY         3
 #define BUZZER_TASK_PRIORITY     2
+#define SENSOR_TASK_PRIORITY     1
 
 /* 队列长度 */
 #define KEY_EVENT_QUEUE_LEN      8
@@ -70,6 +74,7 @@ QueueHandle_t g_xQueueDht11    = NULL;
 TaskHandle_t xKeyTaskHandle    = NULL;
 TaskHandle_t xBuzzerTaskHandle = NULL;
 TaskHandle_t xUITaskHandle     = NULL;
+TaskHandle_t xSensorTaskHandle = NULL;
 
 TimerHandle_t g_Timer       = NULL;
 TimerHandle_t g_Clock_Timer = NULL;
@@ -197,17 +202,20 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE END RTOS_QUEUES */
 
   /* USER CODE BEGIN RTOS_THREADS */
-	/* 任务: 3 个应用任务 + 空闲/定时器服务任务 (内核自动创建) */
+	/* 任务: 4 个应用任务 + 空闲/定时器服务任务 (内核自动创建) */
 	xTaskCreate(KeyTask,    "KeyTask",
 	            KEY_TASK_STACK_WORDS, NULL, KEY_TASK_PRIORITY,    &xKeyTaskHandle);
 	xTaskCreate(BuzzerTask, "BuzzerTask",
 	            BUZZER_TASK_STACK_WORDS, NULL, BUZZER_TASK_PRIORITY, &xBuzzerTaskHandle);
 	xTaskCreate(UITask,     "UITask",
 	            UI_TASK_STACK_WORDS, NULL, UI_TASK_PRIORITY,      &xUITaskHandle);
+	xTaskCreate(SensorTask, "SensorTask",
+	            SENSOR_TASK_STACK_WORDS, NULL, SENSOR_TASK_PRIORITY, &xSensorTaskHandle);
 
 	configASSERT(xKeyTaskHandle != NULL);
 	configASSERT(xBuzzerTaskHandle != NULL);
 	configASSERT(xUITaskHandle != NULL);
+	configASSERT(xSensorTaskHandle != NULL);
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -227,6 +235,13 @@ void MX_FREERTOS_Init(void) {
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
 	BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+
+	/* 内核对象尚未创建完成时(上电初始化瞬间引脚误触), 直接忽略,
+	 * 防止把 NULL 句柄传进 FromISR API 触发 configASSERT */
+	if (xKeyTaskHandle == NULL || g_xQueueKeyEvent == NULL)
+	{
+		return;
+	}
 
 	/* 旋转编码器 S1(PB12)/S2(PB0): 双边沿, 正交解码, 满 +-4 算一格 */
 	if (GPIO_Pin == GPIO_PIN_12 || GPIO_Pin == GPIO_PIN_0)

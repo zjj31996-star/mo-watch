@@ -12,9 +12,17 @@
 #include "BuzzerTask.h"
 #include "driver_passive_buzzer.h"
 
+/* 提示音开关: 0=有声(默认), 1=静音. 设置页切换 (原工程叫 power_button) */
+uint8_t g_sound_muted = 0;
+
 void Buzzer_Play(uint16_t freq_hz, uint16_t duration_ms)
 {
     BuzzerNote_t note;
+
+    if (g_sound_muted)
+    {
+        return;
+    }
 
     note.freq_hz     = freq_hz;
     note.duration_ms = duration_ms;
